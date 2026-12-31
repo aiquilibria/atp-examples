@@ -1,418 +1,209 @@
 """
-Simple ATP Agent - Best Practices Example
+Simple ATP agent (ATP spec v0.2.1, atp-python 0.2.1)
 
-This example demonstrates the framework-agnostic ATP Python SDK.
-It shows best practices for using the new core/adapters architecture.
+A minimal ATP-compliant agent served with FastAPI. It needs no model: the agent body
+is a deterministic stand-in (``answer_question``); replace it with your own logic.
 
-Architecture:
-    - Uses atp.core for all protocol logic (framework-agnostic)
-    - No framework dependencies (no A2A, LangChain, etc.)
-    - Simple FastAPI server for JSON-RPC challenge endpoint
-    - Direct use of ATP Exchange client
+What it shows:
+    1. Registration with an ATP Exchange: name, type, capabilities, the challenge
+       ``url``, and the Proof retention window (spec §4.5).
+    2. One Task per query with ``atp_task``: a version 4 UUID task id, the full Proof
+       stored locally, its Proof Sketch committed to the Exchange before the answer
+       is returned (spec §5.1, §8.1, §10).
+    3. The ATP response context: ``atp_metadata`` and the ``outcome`` exactly as
+       recorded, so the caller can check ``outcome_hash`` (spec §7.3, §8.2).
+    4. A failed Task recorded and committed like any other (spec §5.1): an empty
+       question raises inside ``atp_task``; the error outcome is committed.
+    5. The ``atp.challenge`` JSON-RPC endpoint with the SDK's ``ChallengeHandler``:
+       the challenger is resolved at the Exchange before any lookup, and the Proof is
+       returned exactly as recorded (spec §10, §12.2).
 
-Key Features:
-    1. Register agent with ATP Exchange
-    2. Create proofs for query-response interactions
-    3. Store full proofs locally (privacy-preserving)
-    4. Commit proof sketches (hashes only) to exchange
-    5. Handle challenge requests from other agents
+Run (see core/README.md for the whole walkthrough):
 
-Usage:
-    1. Set environment variables:
-       export ATP_API_KEY="your-api-key"
-       export ATP_EXCHANGE_URL="http://localhost:8080"
+    export ATP_API_KEY=...                       # from the Exchange console
+    export ATP_EXCHANGE_URL=http://localhost:8080
+    uv run python core/simple_atp_agent.py
 
-    2. Run the agent:
-       python examples/simple_atp_agent.py
+    curl -s -X POST http://localhost:8100/query \\
+        -H "Content-Type: application/json" -d '{"question": "What is 2+2?"}'
 
-    3. Test query-response:
-        curl -X POST http://localhost:8100/query \\
-            -H "Content-Type: application/json" \\
-            -d '{"question": "What is 2+2?"}'
-        curl -X POST http://localhost:8100/query -H "Content-Type: application/json" -d '{"question": "What is 2+2?"}'
-            {"task_id":"cfa76b21-2c2d-4f26-8f4b-da4e47f6acb9","answer":"4","proof_committed":true}
-
-    4. Test challenge:
-        curl -X POST http://localhost:8100/ \\
-            -H "Content-Type: application/json" \\
-            -d '{"jsonrpc": "2.0", "method": "atp.challenge", "params": {"task_id": "..."}, "id": 1}'
-        curl -X POST http://localhost:8100/ -H "Content-Type: application/json" \\
-            -d '{"jsonrpc": "2.0", "method": "atp.challenge", "params": {"task_id": "cfa76b21-2c2d-4f26-8f4b-da4e47f6acb9"}, "id": 1}'
-            {
-                "jsonrpc":"2.0",
-                "result":{
-                    "proof_data":{
-                        "atp_url":"http://localhost:8080",
-                        "system_id":"774be9e6967f60e8877ac113322f99a38b63673d0f428f38e43eabb92b0e53cc",
-                        "task_id":"cfa76b21-2c2d-4f26-8f4b-da4e47f6acb9",
-                        "query":"What is 2+2?",
-                        "query_hash":"52cb6b5e4a038af1756708f98afb718a08c75b87b2f03dbee4dd9c8139c15c5e",
-                        "response":"4",
-                        "response_hash":"4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a",
-                        "timestamp":"2026-01-28T17:45:05.083323+00:00",
-                        "trust_level":"Verified",
-                        "dependencies":[]
-                    },
-                    "created_at":"2026-01-28T17:45:05.083323+00:00",
-                    "expires_at":"2026-01-28T18:45:05.083323+00:00"
-                },
-                "error":null,
-                "id":1
-            }
+Stop it with Ctrl-C: it prints the Task ids it committed and where to see them.
 """
 
 import os
-
-from fastapi import FastAPI
-from pydantic import BaseModel
+from contextlib import asynccontextmanager
+from typing import Any
 
 from atp.core import (
+    ONTOLOGY_URI,
+    ONTOLOGY_VERSION,
     ATPClient,
     ATPConfig,
     Capability,
+    ChallengeHandler,
     Ontology,
     SQLiteProofStore,
     atp_task,
 )
-from atp.core.logging import get_logger
+from dotenv import load_dotenv
+from fastapi import FastAPI, Request, Response
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 
-logger = get_logger(__name__)
+load_dotenv()
 
 # ===================================================================
 # Configuration
 # ===================================================================
 
-ATP_API_KEY = os.getenv("ATP_API_KEY", "demo-key")
-ATP_EXCHANGE_URL = os.getenv("ATP_EXCHANGE_URL", "http://localhost:8080")
-AGENT_NAME = "simple-atp-agent"
-AGENT_URL = "http://localhost:8100"
-AGENT_TYPE = "agent"
+AGENT_NAME = os.getenv("AGENT_NAME", "simple-atp-agent")
+AGENT_HOST = os.getenv("AGENT_HOST", "127.0.0.1")
+AGENT_PORT = int(os.getenv("AGENT_PORT", "8100"))
+# The registered url: where this agent answers Challenges (spec §4.5, §12.2).
+AGENT_URL = os.getenv("AGENT_URL", f"http://localhost:{AGENT_PORT}/")
+# The console of the Exchange, for the links printed at the end.
+CONSOLE_URL = os.getenv("ATP_CONSOLE_URL", "http://localhost:3000").rstrip("/")
+# Local Proof retention: a system MUST keep each Proof at least for the
+# proof_ttl_seconds it registers (spec §5.1); the SDK registers this value.
+PROOF_TTL_SECONDS = 3600
+
+
+def make_config() -> ATPConfig:
+    """ATP_API_KEY and ATP_EXCHANGE_URL come from the environment (or .env)."""
+    return ATPConfig(
+        proof_ttl_seconds=PROOF_TTL_SECONDS,
+        # Each example keeps its own Proof database (ATP_PROOF_DB_PATH overrides).
+        proof_db_path=os.getenv("ATP_PROOF_DB_PATH", ".atp/simple_atp_agent.db"),
+    )
+
 
 # ===================================================================
-# Initialize ATP Components
-# ===================================================================
-
-# Create ATP configuration
-config = ATPConfig(
-    api_key=ATP_API_KEY,
-    exchange_url=ATP_EXCHANGE_URL,
-    proof_ttl_seconds=3600,  # Proofs expire after 1 hour
-)
-
-# Create local proof storage (privacy-preserving, survives restarts)
-proof_store = SQLiteProofStore(config=config)
-
-# Create ATP client (for exchange communication)
-atp_client = ATPClient(config=config)
-
-# Track our system_id after registration
-system_id: str | None = None
-
-# ===================================================================
-# ATP v0.2.0 Task Classification
+# Task classification (spec §6, ontology v0.2.1)
 #
-# Declare what type of work this agent performs so the Exchange can
-# track and surface task-type analytics.  Use your O*NET SOC code and
-# the relevant capability slugs from the ATP ontology.
+# Optional: without it, every Task is recorded as `unclassified` (the SDK's
+# default since 0.2.1). An explicit classification lets the Exchange build
+# per-class reputation and discovery. The ontology block carries ontology_uri
+# and at least one of occupation, work_activities, or capabilities (§6.1).
 # ===================================================================
-AGENT_CLASSIFICATION = Capability(
-    description="General question-answering agent",
+CLASSIFICATION = Capability(
+    description="General question answering (deterministic demo)",
     ontology=Ontology(
-        ontology_uri="https://agenttrustprotocol.org/ontology/v0.2.0",
-        # O*NET SOC code — 15-2051.00 = Data Scientists
-        # Replace with the code that best matches your agent's role.
-        occupation="15-2051.00",
+        ontology_version=ONTOLOGY_VERSION,  # "0.2.1"
+        ontology_uri=ONTOLOGY_URI,  # https://agenttrustprotocol.org/ontology/v0.2.1
         capabilities=["question-answering"],
-        work_activities=["4.A.4.a.1"],
     ),
 )
 
 # ===================================================================
-# FastAPI Application
-# ===================================================================
-
-app = FastAPI(title="Simple ATP Agent")
-
-
-# Request/Response models
-class QueryRequest(BaseModel):
-    question: str
-
-
-class QueryResponse(BaseModel):
-    task_id: str
-    answer: str
-
-
-class ChallengeRequest(BaseModel):
-    """JSON-RPC 2.0 challenge request"""
-
-    jsonrpc: str = "2.0"
-    method: str
-    params: dict
-    id: int | str
-
-
-class ChallengeResponse(BaseModel):
-    """JSON-RPC 2.0 challenge response"""
-
-    jsonrpc: str = "2.0"
-    result: dict | None = None
-    error: dict | None = None
-    id: int | str
-
-
-# ===================================================================
-# Agent Logic (Simple Q&A)
+# The agent body (no model)
 # ===================================================================
 
 
 def answer_question(question: str) -> str:
-    """
-    Simple Q&A logic (replace with your AI model).
-
-    In a real agent, this would call an LLM, search system, etc.
-    """
-    # Simple demo responses
-    if "2+2" in question or "2 + 2" in question:
+    """A deterministic stand-in for a model call."""
+    if not question.strip():
+        raise ValueError("the question is empty")
+    text = question.lower()
+    if "2+2" in text or "2 + 2" in text:
         return "4"
-    elif "capital" in question.lower() and "france" in question.lower():
+    if "capital" in text and "france" in text:
         return "Paris"
-    elif "hello" in question.lower():
-        return "Hello! How can I help you?"
-    else:
-        return f"I received your question: '{question}'. This is a demo response."
+    return f"I received your question: {question!r}. This is a demo answer."
 
 
 # ===================================================================
-# ATP Integration (Best Practices)
+# The ATP agent
 # ===================================================================
 
 
-async def handle_query_with_atp(question: str) -> tuple[str, str]:
-    """
-    Handle query with ATP proof creation and commitment.
-
-    Uses atp_task utility for automatic handling of:
-    - atp_task_id generation (ensures consistent naming)
-    - Proof creation and local storage
-    - Commit to exchange (hashes only)
-
-    This is the recommended pattern for ATP integration!
-    The agent developer only needs to:
-    1. Call this function with the question
-    2. Get back atp_task_id to return to client
-
-    Returns:
-        tuple: (atp_task_id, answer, atp_committed)
-    """
-    # Use atp_task context manager - handles ATP lifecycle automatically!
-    # Pass classification so the Exchange knows what type of work this task is.
-    async with atp_task(
-        atp_client,
-        proof_store,
-        query=question,
-        classification=AGENT_CLASSIFICATION,
-    ) as task:
-        # Agent just focuses on answering the question
-        answer = answer_question(task.query)
-
-        # Tell ATP what the response is - it handles the rest!
-        task.set_response(answer)
-
-        # task.atp_task_id is automatically generated
-        # Proof is automatically created and committed on context exit
-
-    # Return the atp_task_id and result
-    return task.atp_task_id, answer
+class QueryRequest(BaseModel):
+    question: str
 
 
-# ===================================================================
-# HTTP Endpoints
-# ===================================================================
+def create_app(config: ATPConfig | None = None) -> FastAPI:
+    config = config or make_config()
+    client = ATPClient(config=config)
+    store = SQLiteProofStore(config=config)
+    challenges = ChallengeHandler(store, client)
+    state: dict[str, Any] = {"system_id": None, "tasks": []}
 
-
-@app.on_event("startup")
-async def startup():
-    """Register agent with ATP Exchange on startup"""
-    global system_id
-
-    try:
-        registration = await atp_client.register_system(
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        # Registration is idempotent (same name and API key): safe on every start.
+        registration = await client.register_system(
             name=AGENT_NAME,
-            system_type=AGENT_TYPE,
+            system_type="agent",
+            capabilities=[CLASSIFICATION.model_dump(mode="json", exclude_none=True)],
+            url=AGENT_URL,
+            proof_ttl_seconds=PROOF_TTL_SECONDS,
         )
-        system_id = registration.system_id
-        logger.info(
-            "agent_registered",
-            system_id=system_id,
-            agent_name=AGENT_NAME,
-            agent_url=AGENT_URL,
-        )
-    except Exception as e:
-        logger.warning(
-            "registration_failed",
-            error=str(e),
-            mode="offline",
-        )
+        state["system_id"] = registration.system_id
+        print(f"registered {AGENT_NAME}: {registration.system_uri}", flush=True)
+        print(f"challenge endpoint (registered url): {AGENT_URL}", flush=True)
+        yield
+        print_summary(state)
+        await store.stop()
+        await client.close()
 
+    app = FastAPI(title="Simple ATP agent (ATP v0.2.1)", lifespan=lifespan)
+    app.state.atp = state
 
-@app.post("/query", response_model=QueryResponse)
-async def query(request: QueryRequest):
-    """
-    Query endpoint - demonstrates ATP proof creation.
-
-    Example:
-        curl -X POST http://localhost:8100/query \\
-          -H "Content-Type: application/json" \\
-          -d '{"question": "What is 2+2?"}'
-    """
-    task_id, answer = await handle_query_with_atp(request.question)
-
-    return QueryResponse(task_id=task_id, answer=answer)
-
-
-@app.post("/", response_model=ChallengeResponse)
-async def challenge(request: ChallengeRequest):
-    """
-    JSON-RPC 2.0 endpoint - handles ATP challenge requests.
-
-    Another agent can challenge this agent to prove a previous interaction.
-    This endpoint returns the full proof from local storage.
-
-    Example:
-        curl -X POST http://localhost:8100/ \\
-          -H "Content-Type: application/json" \\
-          -d '{
-            "jsonrpc": "2.0",
-            "method": "atp.challenge",
-            "params": {"task_id": "abc123"},
-            "id": 1
-          }'
-    """
-    # Validate JSON-RPC request
-    if request.jsonrpc != "2.0":
-        return ChallengeResponse(
-            id=request.id,
-            error={
-                "code": -32600,
-                "message": "Invalid Request - jsonrpc must be '2.0'",
-            },
-        )
-
-    if request.method not in ("atp.challenge", "challenge"):
-        return ChallengeResponse(
-            id=request.id,
-            error={"code": -32601, "message": f"Method '{request.method}' not found"},
-        )
-
-    # Extract task_id from ATP v0.2.0 nested structure
-    atp_payload = request.params.get("atp_payload")
-    if not atp_payload:
-        # Fallback to old flat structure for backward compatibility
-        task_id = request.params.get("task_id")
-        challenger = request.params.get("challenger")
-    else:
-        # ATP v0.2.0: Extract from nested structure
-        task_data = atp_payload.get("task", {})
-        task_id = task_data.get("task_id")
-        challenger_identity = task_data.get("identity", {})
-        # Convert to old format for logging
-        challenger = {
-            "system_id": challenger_identity.get("system_id", "unknown"),
-            "atp_url": challenger_identity.get("atp_exchange_url", "unknown"),
-        }
-
-    if not task_id:
-        return ChallengeResponse(
-            id=request.id,
-            error={"code": -32602, "message": "Missing required parameter: task_id"},
-        )
-
-    # Log challenger identity
-    if challenger:
-        challenger_id = challenger.get("system_id", "unknown")
-        challenger_url = challenger.get("atp_url", "unknown")
-        logger.info(
-            "challenge_received",
-            task_id=task_id,
-            challenger_id=challenger_id,
-            challenger_url=challenger_url,
-        )
-        # Agents can optionally validate challenger against ATP Exchange here
-    else:
-        logger.warning("anonymous_challenge_rejected", task_id=task_id)
-        return ChallengeResponse(
-            id=request.id,
-            error={"code": -32602, "message": "Missing required parameter: challenger"},
-        )
-
-    # Retrieve proof from local storage
-    try:
-        stored_proof = await proof_store.get(task_id)
-
-        if not stored_proof:
-            return ChallengeResponse(
-                id=request.id,
-                error={
-                    "code": -32000,
-                    "message": f"Proof not found for task_id: {task_id}",
-                },
+    @app.post("/query")
+    async def query(request: QueryRequest):
+        task = None
+        try:
+            # The Proof is built, stored, and its sketch committed when the block exits,
+            # before this handler returns (spec §8.1).
+            async with atp_task(
+                client, store, query=request.question, classification=CLASSIFICATION
+            ) as task:
+                task.set_response(answer_question(task.query))
+        except ValueError as e:
+            # A failed Task is committed like any other (spec §5.1); the SDK attaches
+            # its response context (§7.3) to the exception once it is committed.
+            context = getattr(e, "atp_response_context", None) or {}
+            assert task is not None
+            if context:
+                state["tasks"].append((task.atp_task_id, "error"))
+                print(f"task {task.atp_task_id} committed (failed: {e})", flush=True)
+            return JSONResponse(
+                status_code=422,
+                content={"task_id": task.atp_task_id, "error": str(e), **context},
             )
+        state["tasks"].append((task.atp_task_id, "success"))
+        print(f"task {task.atp_task_id} committed", flush=True)
+        # task_id for the requester, and the response context of spec §7.3.
+        return {"task_id": task.atp_task_id, "answer": task.response, **task.response_context()}
 
-        # Return full proof (includes query & response) as StoredProof
-        return ChallengeResponse(
-            id=request.id,
-            result=stored_proof.model_dump(mode="json"),
-        )
+    @app.post("/")
+    async def challenge(request: Request):
+        """``atp.challenge`` (JSON-RPC 2.0, spec §12.2) at the registered url."""
+        response = await challenges.handle(await request.body())
+        if response is None:  # a JSON-RPC notification gets no response
+            return Response(status_code=204)
+        return response
 
-    except Exception as e:
-        return ChallengeResponse(
-            id=request.id,
-            error={"code": -32603, "message": f"Internal error: {str(e)}"},
-        )
+    @app.get("/health")
+    async def health():
+        return {"status": "ok", "agent": AGENT_NAME, "system_id": state["system_id"]}
 
-
-@app.get("/health")
-async def health():
-    """Health check endpoint"""
-    return {
-        "status": "healthy",
-        "agent": AGENT_NAME,
-        "atp_enabled": True,
-        "registered": system_id is not None,
-        "system_id": system_id,
-        "exchange_url": ATP_EXCHANGE_URL,
-    }
+    return app
 
 
-# ===================================================================
-# Main
-# ===================================================================
+def print_summary(state: dict[str, Any]) -> None:
+    system_id = state["system_id"]
+    print(f"\n{AGENT_NAME} committed {len(state['tasks'])} Task(s) as system {system_id}:")
+    for task_id, status in state["tasks"]:
+        print(f"  {task_id} ({status})  {CONSOLE_URL}/tasks/{system_id}/{task_id}")
+    print(f"(a v0.2.1 console lists them at {CONSOLE_URL}/commits)", flush=True)
 
 
-def main():
-    """Run the agent"""
+def main() -> None:
     import uvicorn
 
-    logger.info(
-        "agent_starting",
-        agent_name=AGENT_NAME,
-        agent_url=AGENT_URL,
-        exchange_url=ATP_EXCHANGE_URL,
-        endpoints={
-            "query": "POST /query",
-            "challenge": "POST /",
-            "health": "GET /health",
-        },
-        features=[
-            "framework-agnostic",
-            "privacy-preserving",
-            "atp-compliant",
-        ],
-    )
-
-    uvicorn.run(app, host="127.0.0.1", port=8100, log_level="info")  # bind loopback; widen deliberately for deployment
+    # Bound to the loopback address; widen deliberately for a deployment, and serve
+    # the challenge endpoint over TLS there (spec §12.2).
+    uvicorn.run(create_app(), host=AGENT_HOST, port=AGENT_PORT, log_level="warning")
 
 
 if __name__ == "__main__":
