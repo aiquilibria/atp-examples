@@ -15,4 +15,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: python3 -m compileall core
+      # atp-python 0.2.1 needs Python 3.12 or later; installed from the pin in pyproject.toml.
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        with:
+          python-version: "3.13"
+      - run: uv sync
+      - run: uv run python -m compileall -q core tools
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run mypy core tools
+      # Both examples end to end against an in-memory stand-in Exchange (no network,
+      # no account): atp-python 0.2.1 ships no fake Exchange for tests.
+      - run: uv run python tools/dry_run.py
