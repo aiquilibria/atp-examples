@@ -1,178 +1,230 @@
 """
-ATP Verifying Agent Example
+Verifying ATP agent (ATP spec v0.3 draft, atp-python 0.3)
 
-Demonstrates how to build an agent that verifies the work of other ATP-compliant
-agents using the challenge-response pattern.
+An agent that relies on another agent's answer only after verifying it, and records
+what it verified in its own committed Task. No model is involved.
 
-The ATP SDK handles all proof verification transparently:
-- ``ATPClient.challenge(verify=True)`` (the default) sends the challenge, parses
-  the response, re-derives the hashes, and cross-checks them against the committed
-  proof sketch on the ATP Exchange — all in one call.
-- The verifying agent just acts on the boolean result; it never touches raw hashes
-  or proof fields directly.
+Steps:
+    1. Register with a signing key and the REQUIRED challenge ``url`` (spec §4.5),
+       and serve ``atp.challenge`` there while it runs (``--serve`` keeps it up).
+    2. Inside its own Task ``V`` (``atp_task``):
+       a. ask the target agent (``simple_atp_agent.py``) with the request context of
+          ``V`` (``caller_task_id``, §7.2): the agent's Task names ``V`` in its context
+          (``invoked_by``, §5.1);
+       b. receive the answer (§8.2, ``receive_answer``): read the commit of the Task it
+          names, check the outcome against ``outcome_hash`` and the commitment's context
+          against ``V``, and list the Task among ``V``'s dependencies with its Integrity
+          evaluation;
+       c. Challenge (§8.3, §12.2): a signed UCAN invocation; the target returns its full
+          Proof and the SDK checks every hash against the Proof Sketch (§9.2) and
+          submits a signed Integrity assessment (§9.3);
+       d. a Quality evaluation of the answer against a rubric, submitted as a signed
+          assessment and recorded in the dependency entry.
+       If the target cannot be challenged, ``V`` is recorded as failed and still
+       committed (§5.1).
+    3. Print the Task ids and where to see them.
 
-Usage:
-    1. Start ``simple_atp_agent.py`` in another terminal
-    2. Run this verifying agent:
-       python examples/core/verifying_agent.py
+Run, with ``simple_atp_agent.py`` running in another terminal:
+
+    uv run python core/verifying_agent.py
 """
 
+import argparse
 import asyncio
+import json
 import os
+import sys
 from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
 
 import httpx
-
+import uvicorn
 from atp.core import (
     ATPClient,
     ATPConfig,
+    ChallengeHandler,
     DependencyEvaluation,
+    SigningKey,
     SQLiteProofStore,
     atp_task,
 )
-from atp.core.logging import configure_logging, get_logger
+from atp.core.exceptions import ATPError
+from atp.core.models import AssessmentDimension
+from dotenv import load_dotenv
+from fastapi import FastAPI, Request, Response
 
-configure_logging(level="INFO", use_json=False)
-logger = get_logger(__name__)
+load_dotenv()
 
-ATP_API_KEY = os.getenv("ATP_API_KEY", "demo-key")
-ATP_EXCHANGE_URL = os.getenv("ATP_EXCHANGE_URL", "http://localhost:8080")
 TARGET_AGENT_URL = os.getenv("TARGET_AGENT_URL", "http://localhost:8100")
+VERIFIER_NAME = os.getenv("VERIFIER_NAME", "verifying-agent")
+VERIFIER_HOST = os.getenv("VERIFIER_HOST", "127.0.0.1")
+VERIFIER_PORT = int(os.getenv("VERIFIER_PORT", "8101"))
+VERIFIER_URL = os.getenv("VERIFIER_URL", f"http://localhost:{VERIFIER_PORT}/")
+CONSOLE_URL = os.getenv("ATP_CONSOLE_URL", "http://localhost:3000").rstrip("/")
+KEY_PATH = Path(os.getenv("ATP_KEY_PATH", f".atp/keys/{VERIFIER_NAME}.jwk"))
+QUESTION = "What is 2+2?"
+EXPECTED = "4"
 
 
-async def query_agent(agent_url: str, question: str) -> tuple[str, str]:
-    """Query an ATP agent and return ``(task_id, answer)``."""
-    async with httpx.AsyncClient() as client:
-        response = await client.post(
-            f"{agent_url}/query",
-            json={"question": question},
-            timeout=30.0,
-        )
-        response.raise_for_status()
-        data = response.json()
-
-        task_id = data.get("task_id") or data.get("atp_task_id")
-        answer = data.get("answer") or data.get("result")
-
-        if not task_id:
-            raise ValueError("Response missing atp_task_id/task_id")
-
-        return task_id, answer
+def load_signing_key(path: Path) -> SigningKey:
+    """The system's ML-DSA-65 key: ATP_SIGNING_KEY (a private JWK), else ``path``,
+    created on first run with mode 0600. Keep it: the registration is bound to it."""
+    if os.getenv("ATP_SIGNING_KEY"):
+        return SigningKey.from_jwk(json.loads(os.environ["ATP_SIGNING_KEY"]))
+    if path.exists():
+        return SigningKey.from_jwk(json.loads(path.read_text()))
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    key = SigningKey.generate(kid="k1")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(key.to_jwk(private=True), f)
+    return key
 
 
-async def main() -> None:
-    logger.info(
-        "verifying_agent_starting",
-        target_agent=TARGET_AGENT_URL,
-        exchange_url=ATP_EXCHANGE_URL,
+def make_config() -> ATPConfig:
+    """ATP_API_KEY and ATP_EXCHANGE_URL come from the environment (or .env)."""
+    return ATPConfig(
+        signing_key=load_signing_key(KEY_PATH),
+        proof_ttl_seconds=3600,
+        proof_db_path=os.getenv("ATP_PROOF_DB_PATH", f".atp/{VERIFIER_NAME}.db"),
     )
 
-    config = ATPConfig(api_key=ATP_API_KEY, exchange_url=ATP_EXCHANGE_URL)
-    atp_client = ATPClient(config=config)
-    proof_store = SQLiteProofStore(config=config)
 
-    # Step 0: Register — required so the challenger identity is included in the
-    # challenge request (ATP v0.2.0 accountability requirement).
+def system_id_of(system_uri: str) -> str:
+    return system_uri.rstrip("/").rsplit("/", 1)[-1]
+
+
+def challenge_app(handler: ChallengeHandler) -> FastAPI:
+    """The verifier's own challenge endpoint, at its registered url (§4.5, §12.2)."""
+    app = FastAPI(title="Verifying agent: challenge endpoint")
+
+    @app.post("/")
+    async def challenge(request: Request):
+        response = await handler.handle(await request.body())
+        return Response(status_code=204) if response is None else response
+
+    return app
+
+
+async def run(
+    config: ATPConfig | None = None,
+    target_url: str = TARGET_AGENT_URL,
+    serve: bool = False,
+    listen: bool = True,
+) -> bool:
+    config = config or make_config()
+    client = ATPClient(config=config)
+    store = SQLiteProofStore(config=config)
+    server: uvicorn.Server | None = None
+    serving: asyncio.Task[Any] | None = None
+    integrity, quality = "unverified", "unevaluated"
     try:
-        registration = await atp_client.register_system(name="verifying-agent", system_type="agent")
-        logger.info("registration_success", system_id=registration.system_id)
-    except Exception as e:
-        logger.error("registration_failed", error=str(e))
-        return
-
-    # Step 1: Query the target agent.
-    question = "What is 2+2?"
-    logger.info("step_1_query", question=question)
-
-    try:
-        task_id, answer = await query_agent(TARGET_AGENT_URL, question)
-        logger.info("query_success", answer=answer, task_id=task_id)
-    except Exception as e:
-        logger.error("query_failed", error=str(e))
-        return
-
-    # Initialise stored_proof so it is always defined even if the challenge block
-    # raises before the assignment.
-    stored_proof = None
-
-    # Step 2: Challenge-and-verify.
-    #
-    # ``challenge(verify=True)`` (the default) does everything in one call:
-    #   • Sends the JSON-RPC challenge with our identity to the target agent
-    #   • Parses the returned StoredProof
-    #   • Recomputes invocation_hash and outcome_hash from the proof content
-    #   • Fetches the proof sketch committed to the ATP Exchange
-    #   • Confirms the hashes match — proving the agent didn't fabricate the proof
-    #
-    # Nothing here needs to touch individual hash fields.
-    verification_query = f"Verify that {TARGET_AGENT_URL} correctly answered: {question}"
-
-    async with atp_task(atp_client, proof_store, query=verification_query) as verification_task:
-        logger.info("step_2_challenge", task_id=task_id)
-
-        exchange_verified = False
-        message = "Unknown error"
-
-        try:
-            stored_proof, verified, message = await atp_client.challenge(
-                agent_url=TARGET_AGENT_URL,
-                task_id=task_id,
-                # verify=True is the default; shown explicitly for clarity
-                verify=True,
-                # Pass the verifier's own task_id so the integrity assessment
-                # is linked to a challengeable ATP proof of this verification work.
-                assessor_task_id=verification_task.atp_task_id,
+        # 1. Register (keys and key_proof from config.signing_key), then answer
+        #    Challenges at the registered url while running.
+        registration = await client.register_system(
+            name=VERIFIER_NAME, system_type="agent", url=VERIFIER_URL
+        )
+        print(f"registered {VERIFIER_NAME}: {registration.system_uri}")
+        if listen:
+            app = challenge_app(ChallengeHandler(store, client))
+            server = uvicorn.Server(
+                uvicorn.Config(app, host=VERIFIER_HOST, port=VERIFIER_PORT, log_level="warning")
             )
+            serving = asyncio.create_task(server.serve())
 
-            if verified:
-                logger.info("verification_success", message=message)
-                exchange_verified = True
-
-                # Apply quality rubric: "What is 2+2?" → expected answer is "4".
-                # The quality verdict is embedded in the dependency's evaluations list
-                # and committed to the Exchange as part of this verifier's proof sketch —
-                # no separate assessment API call is needed.
-                quality_result = "passed" if answer.strip() == "4" else "failed"
-                now = datetime.now(UTC)
-
-                verification_task.add_dependent_proof(
-                    stored_proof,
-                    evaluations=[
-                        DependencyEvaluation(
-                            evaluation_type="integrity",
-                            evaluation_result="verified",
-                            evaluated_at=now,
-                        ),
-                        DependencyEvaluation(
-                            evaluation_type="quality",
-                            evaluation_result=quality_result,
-                            evaluated_at=now,
-                        ),
-                    ],
+        async with atp_task(
+            client, store, query=f"Verify the answer of {target_url} to {QUESTION!r}"
+        ) as task:
+            # 2a. Ask within V: the request context names V (caller_task_id, §7.2).
+            async with httpx.AsyncClient(timeout=30.0) as http:
+                reply = await http.post(
+                    f"{target_url.rstrip('/')}/query",
+                    json={"question": QUESTION, **task.request_context()},
                 )
-                logger.info(
-                    "dependent_proof_added",
-                    dependency_task_id=task_id,
-                    quality_result=quality_result,
+            reply.raise_for_status()
+            answer: dict[str, Any] = reply.json()
+            target_task_id = answer["atp_metadata"]["responder_task_id"]
+            target_uri = answer["atp_metadata"]["responder_system_uri"]
+            target_system_id = system_id_of(target_uri)
+            print(f"target answered {answer.get('answer')!r} in task {target_task_id}")
+
+            # 2b. Receive the answer (§8.2): commit read, outcome and context checked,
+            #     the Task listed among V's dependencies with its Integrity evaluation.
+            check = await task.receive_answer(answer)
+            print(f"answer received: {'verified' if check.verified else 'NOT verified'}")
+            print(f"  ({check.message})")
+
+            # 2c. Challenge: signed, full Proof, every hash (§9.2); Integrity submitted.
+            try:
+                proof, verified, message = await client.challenge(
+                    agent_url=target_url,
+                    task_id=target_task_id,
+                    assessor_task_id=task.atp_task_id,
+                    target_system_id=target_system_id,
                 )
+            except ATPError as e:
+                # Recorded as a failed Task and committed all the same (§5.1).
+                task.set_error("challenge_failed", str(e))
+                print(f"challenge failed: {e}")
             else:
-                logger.error("verification_failed", message=message)
+                print(f"challenge: {'verified' if verified else 'FAILED'} ({message})")
+                integrity = "verified" if verified and check.verified else "compromised"
 
-        except Exception as e:
-            logger.error("challenge_failed", error=str(e))
+                # 2d. Quality against a rubric: a signed assessment (§9.3), and an
+                #     evaluation in the dependency entry receive_answer listed.
+                received = (proof.outcome.get("result") or {}).get("response")
+                passed = verified and str(received).strip() == EXPECTED
+                quality = "passed" if passed else "failed"
+                now = datetime.now(UTC)
+                await client.report_assessment(
+                    assessed_system_id=target_system_id,
+                    assessed_task_id=target_task_id,
+                    dimension=AssessmentDimension.QUALITY,
+                    assessment=quality,
+                    assessed_at=now,
+                    assessor_task_id=task.atp_task_id,
+                )
+                if check.dependency is not None:
+                    check.dependency.evaluations.append(
+                        DependencyEvaluation(
+                            evaluation_type="quality", evaluation_result=quality, evaluated_at=now
+                        )
+                    )
+                task.set_response(f"integrity {integrity}, quality {quality}")
 
-        verification_task.set_response(
-            f"Verification {'VERIFIED' if exchange_verified else 'FAILED'}: "
-            f"{message if exchange_verified else 'Proof did not match ATP Exchange'}"
+        # 3. Where to see them.
+        print("\nTasks:")
+        print(
+            f"  target    {target_task_id}  {CONSOLE_URL}/tasks/{target_system_id}/{target_task_id}"
         )
+        print(
+            f"  verifier  {task.atp_task_id}  "
+            f"{CONSOLE_URL}/tasks/{registration.system_id}/{task.atp_task_id}"
+        )
+        print(f"verifier task committed: {task.outcome is not None}")
+        print(f"result: integrity {integrity}, quality {quality}")
+        if serve and serving is not None:
+            print(f"serving Challenges at {VERIFIER_URL} (Ctrl-C to stop)")
+            await serving
+        return integrity == "verified" and quality == "passed"
+    finally:
+        if server is not None:
+            server.should_exit = True
+        if serving is not None:
+            await serving
+        await store.stop()
+        await client.close()
 
-    logger.info(
-        "verification_complete",
-        exchange_verified=exchange_verified,
-        verifier_committed=verification_task._committed,
-        status="SUCCESS" if exchange_verified else "FAILED",
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Verifying ATP agent (spec v0.3)")
+    parser.add_argument(
+        "--serve", action="store_true", help="keep answering Challenges after the run"
     )
+    args = parser.parse_args()
+    sys.exit(0 if asyncio.run(run(serve=args.serve)) else 1)
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()
