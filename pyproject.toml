@@ -18,9 +18,8 @@ dev = [
 ]
 
 [tool.uv.sources]
-# atp-python 0.2.1 is not tagged yet: pinned to commit 3f0dd99 ("Apply ruff format",
-# version 0.2.1). When the SDK is tagged, replace `rev = "…"` with `tag = "v0.2.1"`.
-atp-python = { git = "https://github.com/aiquilibria/atp-python.git", rev = "3f0dd998a02d5ec0e44815aea30a0cd30b8dded0" }
+# The SDK release these examples are written for.
+atp-python = { git = "https://github.com/aiquilibria/atp-python.git", tag = "v0.2.1" }
 
 [tool.ruff]
 line-length = 100
