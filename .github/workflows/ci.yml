@@ -15,4 +15,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: python3 -m compileall core
+      # atp-python 0.3 needs Python 3.15 (SSLContext.set_groups restricts TLS key exchange
+      # to ML-KEM, spec §7.7) with an ssl module linking OpenSSL 3.5 or later; installed
+      # from the pin in pyproject.toml.
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        with:
+          python-version: "3.15"
+      - run: uv sync
+      - run: uv run python -c "import ssl, sys; print(sys.version, ssl.OPENSSL_VERSION); assert ssl.OPENSSL_VERSION_INFO[:2] >= (3, 5)"
+      - run: uv run python -m compileall -q core tools
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run mypy core tools
+      # All three examples end to end against the fake Exchange of atp-python's tests,
+      # read from the SDK at the commit or tag pinned in pyproject.toml.
+      - run: uv run python tools/dry_run.py
