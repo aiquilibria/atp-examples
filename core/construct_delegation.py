@@ -1,5 +1,5 @@
 """
-A Construct that delegates one capability to an agent (ATP spec v0.3 draft, atp-python 0.3)
+A Construct that delegates one capability to an agent (ATP spec v0.3, atp-python 0.3)
 
 The smallest runnable form of what v0.3 introduces (spec §4.3, §7.6, §8.5, §9.5), all on
 this computer and in one process, with no model:

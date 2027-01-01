@@ -1,9 +1,9 @@
 # Core examples: walkthrough and ATP v0.3 compliance
 
 `simple_atp_agent.py`, `verifying_agent.py`, and `construct_delegation.py` run against an
-ATP Exchange that implements the [v0.3 draft](https://agenttrustprotocol.org/spec/v0.3),
+ATP Exchange that implements [v0.3](https://agenttrustprotocol.org/spec/v0.3),
 with atp-python 0.3 (pre-release). None needs a model or an LLM key: the agent bodies are
-deterministic stand-ins. Section numbers refer to the v0.3 draft; the
+deterministic stand-ins. Section numbers refer to v0.3; the
 [migration page](https://agenttrustprotocol.org/migrating-v0.2-to-v0.3) lists what
 changed from v0.2.1.
 

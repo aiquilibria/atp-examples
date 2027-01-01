@@ -1,5 +1,5 @@
 """
-Verifying ATP agent (ATP spec v0.3 draft, atp-python 0.3)
+Verifying ATP agent (ATP spec v0.3, atp-python 0.3)
 
 An agent that relies on another agent's answer only after verifying it, and records
 what it verified in its own committed Task. No model is involved.

@@ -1,7 +1,7 @@
 # ATP Examples
 
 Runnable examples for the [Agent Trust Protocol](https://agenttrustprotocol.org)
-([spec v0.3, draft](https://agenttrustprotocol.org/spec/v0.3)) using the official
+([spec v0.3](https://agenttrustprotocol.org/spec/v0.3)) using the official
 [Python SDK](https://github.com/aiquilibria/atp-python), atp-python 0.3 (pre-release).
 For the examples of spec v0.2.1 and atp-python 0.2.1, see the `v0.2.1` branch.
 

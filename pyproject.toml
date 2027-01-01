@@ -1,10 +1,10 @@
 [project]
 name = "atp-examples"
-version = "0.3.0.dev0"
-description = "Runnable examples for the Agent Trust Protocol Python SDK (ATP spec v0.3 draft)"
+version = "0.3.0"
+description = "Runnable examples for the Agent Trust Protocol Python SDK (ATP spec v0.3)"
 requires-python = ">=3.15"  # atp-python 0.3 requires Python 3.15 (ssl: TLS 1.3 with ML-KEM)
 dependencies = [
-    "atp-python>=0.3.0.dev0,<0.4",
+    "atp-python>=0.3.0,<0.4",
     "fastapi>=0.128.0",
     "uvicorn>=0.40.0",
     "httpx>=0.28.1",
@@ -19,7 +19,7 @@ dev = [
 
 [tool.uv.sources]
 # The SDK release these examples are written for.
-atp-python = { git = "https://github.com/aiquilibria/atp-python.git", tag = "v0.3.0.dev0" }
+atp-python = { git = "https://github.com/aiquilibria/atp-python.git", tag = "v0.3.0" }
 
 [tool.ruff]
 line-length = 100

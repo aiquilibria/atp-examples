@@ -1,5 +1,5 @@
 """
-Simple ATP agent (ATP spec v0.3 draft, atp-python 0.3)
+Simple ATP agent (ATP spec v0.3, atp-python 0.3)
 
 A minimal ATP-compliant agent served with FastAPI. It needs no model: the agent body
 is a deterministic stand-in (``answer_question``); replace it with your own logic.
