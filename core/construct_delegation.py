@@ -168,6 +168,7 @@ def make_agent(api_key: str | None, exchange_url: str | None) -> tuple[ATPClient
 
         # The delegations travel in the ATP-Proofs header (§7.5); verify each on receipt
         # (§9.4): signed by the Construct, to this agent, valid now.
+        assert client.did, "the agent is registered before it is called"
         verifier = RequestVerifier(ExchangeResolver(client), client.did)
         received = [p for p in request.headers.get("ATP-Proofs", "").split(",") if p]
         delegations = [(await verifier.verify_delegations([p]))[0] for p in received]
@@ -228,7 +229,7 @@ async def run(request_text: str, mount: Any = None) -> bool:
     print(f"construct {CONSTRUCT_NAME}: {c_reg.system_uri}")
     print(f"agent     {AGENT_NAME}: {a_reg.system_uri}")
 
-    construct_app = asgi(ConstructApp(construct, conversations=False))
+    construct_app = asgi(ConstructApp(construct))
     servers = []
     if mount is not None:
         mount(construct_app, agent_app)

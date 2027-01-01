@@ -18,9 +18,9 @@ dev = [
 ]
 
 [tool.uv.sources]
-# atp-python 0.3 is not tagged yet: pinned to commit 3dc6e9d (the tip of feature/desktop,
+# atp-python 0.3 is not tagged yet: pinned to commit bea1528 (the tip of v0.3,
 # version 0.3.0.dev0). When the SDK is tagged, replace `rev = "…"` with `tag = "v0.3.0"`.
-atp-python = { git = "https://github.com/aiquilibria/atp-python.git", rev = "3dc6e9de224d1cc169b83b6cbe0c5ac20bf6a750" }
+atp-python = { git = "https://github.com/aiquilibria/atp-python.git", rev = "bea152875a0e74cdfba0be81f727896ee3df3110" }
 
 [tool.ruff]
 line-length = 100
